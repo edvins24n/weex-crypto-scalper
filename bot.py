@@ -1,3 +1,4 @@
+
 import os
 import requests
 
@@ -8,20 +9,24 @@ CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 def api(path, params=None):
     r = requests.get(BASE + path, params=params, timeout=20)
     r.raise_for_status()
-    return r.json()
+    data = r.json()
+    if isinstance(data, dict) and data.get("code") not in (None, "00000", 0):
+        raise RuntimeError(str(data))
+    return data
 
-def send(text):
-    requests.post(
+def send(message):
+    r = requests.post(
         f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-        json={"chat_id": CHAT_ID, "text": text},
+        json={"chat_id": CHAT_ID, "text": message},
         timeout=20
-    ).raise_for_status()
+    )
+    r.raise_for_status()
 
 def ema(values, period):
     k = 2 / (period + 1)
     result = values[0]
-    for value in values[1:]:
-        result = value * k + result * (1 - k)
+    for v in values[1:]:
+        result = v * k + result * (1-k)
     return result
 
 def rsi(values, period=14):
@@ -32,9 +37,9 @@ def rsi(values, period=14):
     avg_loss = sum(losses) / period
     if avg_loss == 0:
         return 100
-    return 100 - (100 / (1 + avg_gain / avg_loss))
+    return 100 - 100 / (1 + avg_gain / avg_loss)
 
-def scan_symbol(symbol):
+def scan(symbol):
     one = api("/capi/v3/market/klines", {
         "symbol": symbol, "interval": "1m", "limit": 100
     })
@@ -42,52 +47,87 @@ def scan_symbol(symbol):
         "symbol": symbol, "interval": "5m", "limit": 100
     })
 
-    # Izlaižam pēdējo, vēl nepabeigto sveci
-    one = one[:-1]
-    five = five[:-1]
-
     if len(one) < 60 or len(five) < 60:
         return None
+
+    # Izlaiž pēdējo, nepabeigto sveci
+    one = one[:-1]
+    five = five[:-1]
 
     close1 = [float(c[4]) for c in one]
     close5 = [float(c[4]) for c in five]
 
     e9 = ema(close1[-60:], 9)
     e21 = ema(close1[-60:], 21)
-    e20_5 = ema(close5[-60:], 20)
-    e50_5 = ema(close5[-60:], 50)
-    current = close1[-1]
-    strength = rsi(close1)
+    e20 = ema(close5[-60:], 20)
+    e50 = ema(close5[-60:], 50)
 
-    ranges = [
-        float(c[2]) - float(c[3]) for c in one[-15:]
-    ]
+    strength = rsi(close1)
+    current = close1[-1]
+
+    # Relatīvais apjoms pret iepriekšējām 20 svecēm
+    volumes = [float(c[5]) for c in one]
+    avg_volume = sum(volumes[-21:-1]) / 20
+    rel_volume = volumes[-1] / avg_volume if avg_volume else 0
+
+    # Aptuvens ATR, izmantojot patieso cenu diapazonu
+    ranges = []
+    for i in range(-14, 0):
+        high = float(one[i][2])
+        low = float(one[i][3])
+        previous = close1[i-1]
+        ranges.append(max(high-low, abs(high-previous),
+                          abs(low-previous)))
     atr = sum(ranges) / len(ranges)
 
-    direction = None
+    bullish = close1[-1] > float(one[-1][1])
+    bearish = close1[-1] < float(one[-1][1])
 
-    if e9 > e21 and e20_5 > e50_5 and 50 < strength < 70:
+    long_score = sum([
+        e9 > e21,
+        e20 > e50,
+        52 < strength < 68,
+        bullish,
+        rel_volume >= 1.2
+    ])
+
+    short_score = sum([
+        e9 < e21,
+        e20 < e50,
+        32 < strength < 48,
+        bearish,
+        rel_volume >= 1.2
+    ])
+
+    if atr <= 0:
+        return None
+
+    if long_score >= 4 and rel_volume >= 1.2:
         direction = "LONG"
         stop = current - 1.5 * atr
         target = current + 2 * atr
+        score = long_score
 
-    elif e9 < e21 and e20_5 < e50_5 and 30 < strength < 50:
+    elif short_score >= 4 and rel_volume >= 1.2:
         direction = "SHORT"
         stop = current + 1.5 * atr
         target = current - 2 * atr
+        score = short_score
 
-    if not direction or atr <= 0:
+    else:
         return None
 
     return (
         f"🚨 WEEX SCALPER SIGNAL\n\n"
         f"Pair: {symbol}\n"
         f"Direction: {direction}\n"
+        f"Quality: {score}/5\n"
         f"Entry: {current:.8g}\n"
         f"Stop Loss: {stop:.8g}\n"
         f"Take Profit: {target:.8g}\n"
-        f"RSI: {strength:.1f}\n\n"
-        f"⚠️ Testa signāls, nevis garantēta prognoze."
+        f"RSI: {strength:.1f}\n"
+        f"Relative volume: {rel_volume:.2f}x\n\n"
+        f"⚠️ Testa signāls. Nav garantēta prognoze."
     )
 
 def main():
@@ -111,15 +151,14 @@ def main():
     signals = 0
 
     for ticker in liquid[:8]:
-        symbol = ticker["symbol"]
-        checked += 1
         try:
-            result = scan_symbol(symbol)
+            checked += 1
+            result = scan(ticker["symbol"])
             if result:
                 send(result)
                 signals += 1
         except Exception as e:
-            print(f"{symbol}: {e}")
+            print(f"{ticker.get('symbol')}: {e}")
 
     print(f"Checked: {checked}, signals: {signals}")
 
